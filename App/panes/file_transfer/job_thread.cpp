@@ -15,8 +15,14 @@ JobThread::JobThread(long long id,FileTransferModel *parent)
 
 void JobThread::run(){
     auto model = static_cast<FileTransferModel*>(this->parent());
+    //site binding may change after one site has no waiting job any more
+    long long siteid = m_siteid;
     while(true){
-        auto item = model->take(m_siteid);
+        auto item = model->take(siteid);
+        {
+            QMutexLocker locker(&m_taskMutex);
+            m_siteid = siteid;
+        }
         if(this->isInterruptionRequested()){
             break;
         }
@@ -51,7 +57,7 @@ void JobThread::run(){
             //model->removeItem(item->parent()->id(),item->id());
         }else{
             //QList<FileTransferModelItem*> list;
-            long long siteid = item->parent()->id();
+            long long jobSiteId = item->parent()->id();
             long long id = item->id();
             const QString source = item->source();
             const QString destination = item->destination();
@@ -59,17 +65,17 @@ void JobThread::run(){
                 //upload folder
                 auto list = this->listLocal(source);
                 //model->insertFrontAndRemove(siteid,id,list,FileTransferModelItem::Wait);
-                emit uploadFolder(siteid,id,list,FileTransferModelItem::Wait);
+                emit uploadFolder(jobSiteId,id,list,FileTransferModelItem::Wait);
             }else{
                 //download folder
                 QString errorMsg;
-                auto list = this->listRemote(siteid,destination,&errorMsg);
+                auto list = this->listRemote(jobSiteId,destination,&errorMsg);
                 if(!errorMsg.isEmpty()){
                     //model->setItemFailed(siteid,id,errorMsg);//ok remove task
-                    emit errorTask(siteid,id,errorMsg);
+                    emit errorTask(jobSiteId,id,errorMsg);
                 }else{
                     //model->insertFrontAndRemove(siteid,id,list,FileTransferModelItem::Wait);
-                    emit donwloadFolder(siteid,id,list,FileTransferModelItem::Wait);
+                    emit donwloadFolder(jobSiteId,id,list,FileTransferModelItem::Wait);
 
                     //void finishTask(long long siteid,long long id);
                     //void uploadFolder(long long siteid,long long id,QFileInfoList list,int state);

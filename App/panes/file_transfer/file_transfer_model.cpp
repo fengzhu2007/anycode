@@ -10,6 +10,7 @@
 #include <QIcon>
 #include <QMutex>
 #include <QWaitCondition>
+#include <QHash>
 #include <QFileIconProvider>
 #include <QDateTime>
 #include <QDebug>
@@ -309,8 +310,37 @@ public:
     QWaitCondition cond;
     QList<JobThread*> threads;
     QFileIconProvider* provider;
-    FileTransferModel::State state;
+    FileTransferModel::State state = FileTransferModel::Stop;
     bool online = true;
+    //siteid -> threads bound to this site,used to spread threads over sites
+    QHash<long long,int> siteThreads;
+
+    inline int threadCount(long long siteid){ return this->siteThreads.value(siteid); }
+
+    //release the binding between a thread and its site
+    void releaseThread(long long siteid){
+        if(siteid<=0){
+            return ;
+        }
+        auto iter = this->siteThreads.find(siteid);
+        if(iter==this->siteThreads.end()){
+            return ;
+        }
+        if(--iter.value()<=0){
+            this->siteThreads.erase(iter);
+        }
+    }
+
+    //rebind a thread from one site to another
+    void bindThread(long long from,long long to){
+        if(from==to){
+            return ;
+        }
+        this->releaseThread(from);
+        if(to>0){
+            this->siteThreads[to] += 1;
+        }
+    }
 
 };
 
@@ -789,6 +819,7 @@ void FileTransferModel::removeSite(long long id){
                     beginRemoveRows(index,from,from);
                     auto r = d->root->take(i);
                     endRemoveRows();
+                    d->siteThreads.remove(id);
                     delete r;
                 }else{
                     auto index = createIndex(proj->row(),0,proj);
@@ -796,6 +827,7 @@ void FileTransferModel::removeSite(long long id){
                     beginRemoveRows(index,from,from);
                     auto r = proj->take(j);
                     endRemoveRows();
+                    d->siteThreads.remove(id);
                     delete r;
                 }
                 return ;
@@ -1252,7 +1284,8 @@ void FileTransferModel::start(int num){
     int count = qMin(num,ids.size());
     int from = d->threads.size();
     for(int i=from;i<count;i++){
-        auto thread = new JobThread(ids.at(i),this);
+        //site is assigned by model dynamically,0 means no site bound yet
+        auto thread = new JobThread(0,this);
         connect(thread, &JobThread::finished, this, &FileTransferModel::onThreadFinished);
         connect(thread, &JobThread::finishTask, this, &FileTransferModel::onFinishTask);
         connect(thread, &JobThread::errorTask, this, &FileTransferModel::onErrorTask);
@@ -1261,6 +1294,7 @@ void FileTransferModel::start(int num){
         thread->start();
         d->threads << thread;
     }
+    d->cond.wakeAll();
 }
 
 void FileTransferModel::stop(){
@@ -1281,6 +1315,7 @@ void FileTransferModel::finish(){
        // one->wait();
     }
     d->threads.clear();
+    d->siteThreads.clear();
     d->cond.wakeAll();
 }
 
@@ -1292,18 +1327,23 @@ void FileTransferModel::abortJob(long long siteid){
     }
 }
 
-FileTransferModelItem* FileTransferModel::take(int siteid){
+FileTransferModelItem* FileTransferModel::take(long long& siteid){
     QMutexLocker locker(&d->mutex);
-    if( d->root->childrenCount()==0 || d->state == FileTransferModel::Stop || d->online==false){
-        d->cond.wait(&d->mutex,5*1000);
-    }
     FileTransferModelItem *item = nullptr;
-    while(d->state == FileTransferModel::Stop || (item=this->get(siteid))==nullptr){
-        d->cond.wait(&d->mutex,5*1000);
-
+    while(true){
         if(d->state == FileTransferModel::Destory){
+            //release binding before quit
+            d->releaseThread(siteid);
+            siteid = 0;
             return nullptr;
         }
+        if(d->state == FileTransferModel::Running && d->online && d->root->childrenCount()>0){
+            item = this->get(siteid);
+            if(item!=nullptr){
+                break;
+            }
+        }
+        d->cond.wait(&d->mutex,5*1000);
     }
     //set doing
     item->setState(FileTransferModelItem::Doing);
@@ -1312,26 +1352,69 @@ FileTransferModelItem* FileTransferModel::take(int siteid){
     return item;
 }
 
-FileTransferModelItem* FileTransferModel::get(int siteid){
+/*
+ * Pick a waiting job for the calling thread.Siteid is the site this thread is bound to,
+ * it will be changed when the bound site has no waiting job any more.
+ * 1.the bound site still has waiting job,keep working on it
+ * 2.find a site which has waiting job and no thread bound,files of the same site are
+ *   transferred one by one,so threads on one site just block each other
+ * 3.find a site which has waiting job but already has threads,choose the least busy one
+ */
+FileTransferModelItem* FileTransferModel::get(long long& siteid){
+    QList<FileTransferModelItem*> sites;
     int pTotal = d->root->childrenCount();
-begin:
     for(int i=0;i<pTotal;i++){
         auto proj = d->root->childAt(i);
         int sTotal = proj->childrenCount();
         for(int j=0;j<sTotal;j++){
-            auto site = proj->childAt(j);
-            if(siteid==0 || site->id() == siteid){
+            sites << proj->childAt(j);
+        }
+    }
+    //1.current bind site
+    if(siteid>0){
+        for(auto site:sites){
+            if(site->id()==siteid){
                 auto item = site->first(FileTransferModelItem::Wait);
                 if(item!=nullptr){
                     return item;
-                }else if(siteid>0){
-                    siteid = 0;
-                    goto begin;
                 }
+                break;
             }
         }
     }
-    return nullptr;
+    //2.site without any thread
+    for(auto site:sites){
+        if(d->threadCount(site->id())>0){
+            continue;
+        }
+        auto item = site->first(FileTransferModelItem::Wait);
+        if(item!=nullptr){
+            d->bindThread(siteid,site->id());
+            siteid = site->id();
+            return item;
+        }
+    }
+    //3.site with threads,choose the site with fewest threads
+    FileTransferModelItem* target = nullptr;
+    FileTransferModelItem* targetItem = nullptr;
+    int min = 0;
+    for(auto site:sites){
+        int count = d->threadCount(site->id());
+        if(count<=0 || (target!=nullptr && count>=min)){
+            continue;
+        }
+        auto item = site->first(FileTransferModelItem::Wait);
+        if(item!=nullptr){
+            target = site;
+            targetItem = item;
+            min = count;
+        }
+    }
+    if(target!=nullptr){
+        d->bindThread(siteid,target->id());
+        siteid = target->id();
+    }
+    return targetItem;
 }
 
 FileTransferModelItem* FileTransferModel::rootItem(){

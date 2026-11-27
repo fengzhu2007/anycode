@@ -173,7 +173,7 @@ public:
     void finish();//finish all thread
     void abortJob(long long siteid);
 
-    FileTransferModelItem* take(int siteid);
+    FileTransferModelItem* take(long long& siteid);
     FileTransferModelItem* rootItem();
 
     FileTransferModelItem* find(long long id,bool project=false);//find server
@@ -193,7 +193,7 @@ public slots:
 
 private:
     explicit FileTransferModel(QObject *parent = nullptr);
-    FileTransferModelItem* get(int siteid);
+    FileTransferModelItem* get(long long& siteid);
     void insertFrontItems(FileTransferModelItem* parent,QList<FileTransferModelItem*> items,FileTransferModelItem::State state);
     void remoteItems(FileTransferModelItem* site,int from,int end);
 
